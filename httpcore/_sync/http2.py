@@ -58,6 +58,7 @@ class HTTP2Connection(ConnectionInterface):
         self._request_count = 0
         self._init_lock = Lock()
         self._state_lock = Lock()
+        self._stream_lock = Lock()
         self._read_lock = Lock()
         self._write_lock = Lock()
         self._sent_connection_init = False
@@ -130,18 +131,23 @@ class HTTP2Connection(ConnectionInterface):
 
         self._max_streams_semaphore.acquire()
 
+        stream_id: int | None = None
         try:
-            stream_id = self._h2_state.get_next_available_stream_id()
-            self._events[stream_id] = []
-        except h2.exceptions.NoAvailableStreamIDError:  # pragma: nocover
-            self._used_all_stream_ids = True
-            self._request_count -= 1
-            raise ConnectionNotAvailable()
+            with self._stream_lock:
+                try:
+                    stream_id = self._h2_state.get_next_available_stream_id()
+                    self._events[stream_id] = []
+                except h2.exceptions.NoAvailableStreamIDError:  # pragma: nocover
+                    self._used_all_stream_ids = True
+                    self._request_count -= 1
+                    raise ConnectionNotAvailable()
 
-        try:
-            kwargs = {"request": request, "stream_id": stream_id}
-            with Trace("send_request_headers", logger, request, kwargs):
-                self._send_request_headers(request=request, stream_id=stream_id)
+                kwargs = {"request": request, "stream_id": stream_id}
+                with Trace("send_request_headers", logger, request, kwargs):
+                    self._send_request_headers(
+                        request=request, stream_id=stream_id
+                    )
+
             with Trace("send_request_body", logger, request, kwargs):
                 self._send_request_body(request=request, stream_id=stream_id)
             with Trace(
@@ -163,10 +169,11 @@ class HTTP2Connection(ConnectionInterface):
                 },
             )
         except BaseException as exc:  # noqa: PIE786
-            with ShieldCancellation():
-                kwargs = {"stream_id": stream_id}
-                with Trace("response_closed", logger, request, kwargs):
-                    self._response_closed(stream_id=stream_id)
+            if stream_id is not None:
+                with ShieldCancellation():
+                    kwargs = {"stream_id": stream_id}
+                    with Trace("response_closed", logger, request, kwargs):
+                        self._response_closed(stream_id=stream_id)
 
             if isinstance(exc, h2.exceptions.ProtocolError):
                 # One case where h2 can raise a protocol error is when a

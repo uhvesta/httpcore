@@ -1,6 +1,7 @@
 import hpack
 import hyperframe.frame
 import pytest
+import trio as concurrency
 
 import httpcore
 
@@ -380,3 +381,62 @@ async def test_http2_remote_max_streams_update():
                         conn._h2_state.local_settings.max_concurrent_streams,
                     )
                 i += 1
+
+
+@pytest.mark.trio
+async def test_http2_concurrent_requests():
+    """
+    Concurrent requests on a single HTTP/2 connection must each receive
+    a distinct stream ID without racing on h2 state.
+    """
+    origin = httpcore.Origin(b"https", b"example.com", 443)
+    encoder = hpack.Encoder()
+    headers = [
+        (b":status", b"200"),
+        (b"content-type", b"plain/text"),
+    ]
+    stream = httpcore.AsyncMockStream(
+        [
+            hyperframe.frame.SettingsFrame(
+                settings={hyperframe.frame.SettingsFrame.MAX_CONCURRENT_STREAMS: 100}
+            ).serialize(),
+            hyperframe.frame.HeadersFrame(
+                stream_id=1,
+                data=encoder.encode(headers),
+                flags=["END_HEADERS"],
+            ).serialize(),
+            hyperframe.frame.DataFrame(
+                stream_id=1, data=b"Hello, world!", flags=["END_STREAM"]
+            ).serialize(),
+            hyperframe.frame.HeadersFrame(
+                stream_id=3,
+                data=encoder.encode(headers),
+                flags=["END_HEADERS"],
+            ).serialize(),
+            hyperframe.frame.DataFrame(
+                stream_id=3, data=b"Hello, world!", flags=["END_STREAM"]
+            ).serialize(),
+            hyperframe.frame.HeadersFrame(
+                stream_id=5,
+                data=encoder.encode(headers),
+                flags=["END_HEADERS"],
+            ).serialize(),
+            hyperframe.frame.DataFrame(
+                stream_id=5, data=b"Hello, world!", flags=["END_STREAM"]
+            ).serialize(),
+        ]
+    )
+    async with httpcore.AsyncHTTP2Connection(origin=origin, stream=stream) as conn:
+        # First request establishes remote MAX_CONCURRENT_STREAMS=100.
+        r1 = await conn.request("GET", "https://example.com/")
+        assert r1.status == 200
+        assert r1.content == b"Hello, world!"
+
+        async def fetch():
+            resp = await conn.request("GET", "https://example.com/")
+            assert resp.status == 200
+            assert resp.content == b"Hello, world!"
+
+        async with concurrency.open_nursery() as nursery:
+            nursery.start_soon(fetch)
+            nursery.start_soon(fetch)
