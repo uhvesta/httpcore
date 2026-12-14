@@ -1,6 +1,9 @@
+import typing
+
 import hpack
 import hyperframe.frame
 import pytest
+from tests import concurrency
 
 import httpcore
 
@@ -380,3 +383,151 @@ def test_http2_remote_max_streams_update():
                         conn._h2_state.local_settings.max_concurrent_streams,
                     )
                 i += 1
+
+
+
+def test_http2_remote_max_streams_shrink_no_deadlock():
+    """
+    Shrinking SETTINGS_MAX_CONCURRENT_STREAMS below the active stream count
+    while holding _read_lock must not deadlock, and the lower limit must apply
+    to subsequent streams.
+    """
+    origin = httpcore.Origin(b"https", b"example.com", 443)
+    encoder = hpack.Encoder()
+    headers_data = encoder.encode(
+        [(b":status", b"200"), (b"content-type", b"plain/text")]
+    )
+    stream = httpcore.MockStream(
+        [
+            b"".join(
+                [
+                    hyperframe.frame.SettingsFrame(
+                        settings={
+                            hyperframe.frame.SettingsFrame.MAX_CONCURRENT_STREAMS: 2
+                        }
+                    ).serialize(),
+                    hyperframe.frame.HeadersFrame(
+                        stream_id=1, data=headers_data, flags=["END_HEADERS"]
+                    ).serialize(),
+                    hyperframe.frame.DataFrame(stream_id=1, data=b"one-").serialize(),
+                ]
+            ),
+            b"".join(
+                [
+                    hyperframe.frame.SettingsFrame(
+                        settings={
+                            hyperframe.frame.SettingsFrame.MAX_CONCURRENT_STREAMS: 1
+                        }
+                    ).serialize(),
+                    hyperframe.frame.HeadersFrame(
+                        stream_id=3, data=headers_data, flags=["END_HEADERS"]
+                    ).serialize(),
+                    hyperframe.frame.DataFrame(
+                        stream_id=3, data=b"two", flags=["END_STREAM"]
+                    ).serialize(),
+                ]
+            ),
+            hyperframe.frame.DataFrame(
+                stream_id=1, data=b"done", flags=["END_STREAM"]
+            ).serialize(),
+            b"".join(
+                [
+                    hyperframe.frame.HeadersFrame(
+                        stream_id=5, data=headers_data, flags=["END_HEADERS"]
+                    ).serialize(),
+                    hyperframe.frame.DataFrame(
+                        stream_id=5, data=b"three", flags=["END_STREAM"]
+                    ).serialize(),
+                ]
+            ),
+        ]
+    )
+    with httpcore.HTTP2Connection(origin=origin, stream=stream) as conn:
+        with conn.stream("GET", "https://example.com/1") as resp1:
+            assert conn._max_streams == 2
+            assert conn._active_streams == 1
+            with conn.stream("GET", "https://example.com/2") as resp2:
+                assert conn._max_streams == 1
+                assert conn._active_streams == 2
+                resp2.read()
+                assert resp2.content == b"two"
+
+            assert conn._active_streams == 1
+            resp1.read()
+            assert resp1.content == b"one-done"
+
+        assert conn._active_streams == 0
+        resp3 = conn.request("GET", "https://example.com/3")
+        assert resp3.status == 200
+        assert resp3.content == b"three"
+        assert conn.is_idle()
+
+
+
+def test_http2_concurrent_init_failure_pool_retry():
+    """
+    If initializing an HTTP/2 connection fails while another pooled request is
+    concurrently waiting on _init_lock, the waiting request should observe
+    ConnectionNotAvailable and transparently retry on a new connection.
+    """
+    headers_data = hpack.Encoder().encode(
+        [(b":status", b"200"), (b"content-type", b"plain/text")]
+    )
+    ok_frames = [
+        hyperframe.frame.SettingsFrame().serialize(),
+        hyperframe.frame.HeadersFrame(
+            stream_id=1, data=headers_data, flags=["END_HEADERS"]
+        ).serialize(),
+        hyperframe.frame.DataFrame(
+            stream_id=1, data=b"ok", flags=["END_STREAM"]
+        ).serialize(),
+    ]
+
+    class FailFirstWriteStream(httpcore.MockStream):
+        def write(
+            self, buffer: bytes, timeout: typing.Optional[float] = None
+        ) -> None:
+            raise httpcore.WriteError("connection reset during preface")
+
+    class FirstFailHTTP2Backend(httpcore.MockBackend):
+        def __init__(self) -> None:
+            super().__init__(ok_frames, http2=True)
+            self._attempts = 0
+
+        def connect_tcp(
+            self,
+            host: str,
+            port: int,
+            timeout: typing.Optional[float] = None,
+            local_address: typing.Optional[str] = None,
+            socket_options: typing.Optional[
+                typing.Iterable[httpcore.SOCKET_OPTION]
+            ] = None,
+        ) -> httpcore.NetworkStream:
+            self._attempts += 1
+            if self._attempts == 1:
+                return FailFirstWriteStream([], http2=True)
+            return httpcore.MockStream(list(ok_frames), http2=True)
+
+    backend = FirstFailHTTP2Backend()
+    responses: typing.List[httpcore.Response] = []
+    errors: typing.List[Exception] = []
+
+    def fetch(pool: httpcore.ConnectionPool) -> None:
+        try:
+            response = pool.request("GET", "https://example.com/")
+            responses.append(response)
+        except httpcore.WriteError as exc:
+            errors.append(exc)
+
+    with httpcore.ConnectionPool(
+        network_backend=backend, http2=True
+    ) as pool:
+        with concurrency.open_nursery() as nursery:
+            nursery.start_soon(fetch, pool)
+            nursery.start_soon(fetch, pool)
+
+    assert len(errors) == 1
+    assert len(responses) == 1
+    assert responses[0].status == 200
+    assert responses[0].content == b"ok"
