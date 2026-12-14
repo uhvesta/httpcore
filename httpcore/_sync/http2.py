@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import collections
 import enum
 import logging
 import time
@@ -19,7 +20,12 @@ from .._exceptions import (
     RemoteProtocolError,
 )
 from .._models import Origin, Request, Response
-from .._synchronization import Lock, Semaphore, ShieldCancellation
+from .._synchronization import (
+    Event,
+    Lock,
+    ShieldCancellation,
+    ThreadLock,
+)
 from .._trace import Trace
 from .interfaces import ConnectionInterface
 
@@ -63,6 +69,10 @@ class HTTP2Connection(ConnectionInterface):
         self._sent_connection_init = False
         self._used_all_stream_ids = False
         self._connection_error = False
+        self._max_streams = 1
+        self._active_streams = 0
+        self._streams_lock = ThreadLock()
+        self._stream_waiters: collections.deque[Event] = collections.deque()
 
         # Mapping from stream ID to response stream events.
         self._events: dict[
@@ -103,6 +113,10 @@ class HTTP2Connection(ConnectionInterface):
 
         with self._init_lock:
             if not self._sent_connection_init:
+                if self._state == HTTPConnectionState.CLOSED or self._connection_error:
+                    with self._state_lock:
+                        self._request_count -= 1
+                    raise ConnectionNotAvailable()
                 try:
                     sci_kwargs = {"request": request}
                     with Trace(
@@ -111,34 +125,31 @@ class HTTP2Connection(ConnectionInterface):
                         self._send_connection_init(**sci_kwargs)
                 except BaseException as exc:
                     with ShieldCancellation():
-                        self.close()
+                        with self._state_lock:
+                            self._request_count -= 1
+                            self.close()
                     raise exc
 
                 self._sent_connection_init = True
 
                 # Initially start with just 1 until the remote server provides
                 # its max_concurrent_streams value
-                self._max_streams = 1
+                with self._streams_lock:
+                    self._max_streams = 1
 
-                local_settings_max_streams = (
-                    self._h2_state.local_settings.max_concurrent_streams
-                )
-                self._max_streams_semaphore = Semaphore(local_settings_max_streams)
-
-                for _ in range(local_settings_max_streams - self._max_streams):
-                    self._max_streams_semaphore.acquire()
-
-        self._max_streams_semaphore.acquire()
-
+        slot_acquired = False
+        stream_id: int | None = None
         try:
-            stream_id = self._h2_state.get_next_available_stream_id()
-            self._events[stream_id] = []
-        except h2.exceptions.NoAvailableStreamIDError:  # pragma: nocover
-            self._used_all_stream_ids = True
-            self._request_count -= 1
-            raise ConnectionNotAvailable()
+            self._acquire_stream_slot()
+            slot_acquired = True
 
-        try:
+            try:
+                stream_id = self._h2_state.get_next_available_stream_id()
+                self._events[stream_id] = []
+            except h2.exceptions.NoAvailableStreamIDError:  # pragma: nocover
+                self._used_all_stream_ids = True
+                raise ConnectionNotAvailable()
+
             kwargs = {"request": request, "stream_id": stream_id}
             with Trace("send_request_headers", logger, request, kwargs):
                 self._send_request_headers(request=request, stream_id=stream_id)
@@ -164,9 +175,16 @@ class HTTP2Connection(ConnectionInterface):
             )
         except BaseException as exc:  # noqa: PIE786
             with ShieldCancellation():
-                kwargs = {"stream_id": stream_id}
-                with Trace("response_closed", logger, request, kwargs):
-                    self._response_closed(stream_id=stream_id)
+                if stream_id is not None:
+                    kwargs = {"stream_id": stream_id}
+                    with Trace("response_closed", logger, request, kwargs):
+                        self._response_closed(stream_id=stream_id)
+                else:
+                    if slot_acquired:
+                        self._release_stream_slot()  # pragma: nocover
+                    with self._state_lock:
+                        self._request_count -= 1
+                        self._maybe_idle_or_close()
 
             if isinstance(exc, h2.exceptions.ProtocolError):
                 # One case where h2 can raise a protocol error is when a
@@ -350,7 +368,8 @@ class HTTP2Connection(ConnectionInterface):
             if self._connection_terminated is not None:
                 last_stream_id = self._connection_terminated.last_stream_id
                 if stream_id and last_stream_id and stream_id > last_stream_id:
-                    self._request_count -= 1
+                    with self._state_lock:
+                        self._request_count -= 1
                     raise ConnectionNotAvailable()
                 raise RemoteProtocolError(self._connection_terminated)
 
@@ -387,6 +406,39 @@ class HTTP2Connection(ConnectionInterface):
 
         self._write_outgoing_data(request)
 
+    def _wake_stream_waiters(self) -> None:
+        # Caller must hold self._streams_lock.
+        available = self._max_streams - self._active_streams
+        for _ in range(max(available, 0)):
+            if not self._stream_waiters:
+                break
+            self._stream_waiters.popleft().set()
+
+    def _acquire_stream_slot(self) -> None:
+        while True:
+            with self._streams_lock:
+                if self._state == HTTPConnectionState.CLOSED or self._connection_error:
+                    raise ConnectionNotAvailable()
+                if self._active_streams < self._max_streams:
+                    self._active_streams += 1
+                    return
+                event = Event()
+                self._stream_waiters.append(event)
+            try:
+                event.wait()
+            except BaseException:
+                with self._streams_lock:
+                    try:
+                        self._stream_waiters.remove(event)
+                    except ValueError:  # pragma: nocover
+                        self._wake_stream_waiters()
+                raise
+
+    def _release_stream_slot(self) -> None:
+        with self._streams_lock:
+            self._active_streams -= 1
+            self._wake_stream_waiters()
+
     def _receive_remote_settings_change(
         self, event: h2.events.RemoteSettingsChanged
     ) -> None:
@@ -399,33 +451,39 @@ class HTTP2Connection(ConnectionInterface):
                 self._h2_state.local_settings.max_concurrent_streams,
             )
             if new_max_streams and new_max_streams != self._max_streams:
-                while new_max_streams > self._max_streams:
-                    self._max_streams_semaphore.release()
-                    self._max_streams += 1
-                while new_max_streams < self._max_streams:
-                    self._max_streams_semaphore.acquire()
-                    self._max_streams -= 1
+                # Never block while _read_lock is held; shrinking takes effect
+                # naturally as active streams finish and release their slots.
+                with self._streams_lock:
+                    self._max_streams = new_max_streams
+                    self._wake_stream_waiters()
 
-    def _response_closed(self, stream_id: int) -> None:
-        self._max_streams_semaphore.release()
-        del self._events[stream_id]
-        with self._state_lock:
-            if self._connection_terminated and not self._events:
+    def _maybe_idle_or_close(self) -> None:
+        # Caller must hold self._state_lock.
+        if self._connection_terminated and not self._events:
+            if self._state != HTTPConnectionState.CLOSED:  # pragma: nocover
+                self.close()
+        elif self._state == HTTPConnectionState.ACTIVE and not self._events:
+            self._state = HTTPConnectionState.IDLE
+            if self._keepalive_expiry is not None:
+                now = time.monotonic()
+                self._expire_at = now + self._keepalive_expiry
+            if self._used_all_stream_ids:  # pragma: nocover
                 self.close()
 
-            elif self._state == HTTPConnectionState.ACTIVE and not self._events:
-                self._state = HTTPConnectionState.IDLE
-                if self._keepalive_expiry is not None:
-                    now = time.monotonic()
-                    self._expire_at = now + self._keepalive_expiry
-                if self._used_all_stream_ids:  # pragma: nocover
-                    self.close()
+    def _response_closed(self, stream_id: int) -> None:
+        self._release_stream_slot()
+        del self._events[stream_id]
+        with self._state_lock:
+            self._maybe_idle_or_close()
 
     def close(self) -> None:
         # Note that this method unilaterally closes the connection, and does
         # not have any kind of locking in place around it.
         self._h2_state.close_connection()
-        self._state = HTTPConnectionState.CLOSED
+        with self._streams_lock:
+            self._state = HTTPConnectionState.CLOSED
+            while self._stream_waiters:
+                self._stream_waiters.popleft().set()
         self._network_stream.close()
 
     # Wrappers around network read/write operations...
